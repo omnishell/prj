@@ -429,21 +429,21 @@ __helper__() {
     }
 
     __prj_helper_init() {
-        local env="" lang=""
+        local env="" lang="" name=""
         while [[ $# -gt 0 ]]; do
             case "$1" in
                 -e|--env) env="$2"; shift 2 ;;
                 -l|--lang) lang="$2"; shift 2 ;;
                 --lang=*) lang="${1#*=}"; shift ;;
                 -h|--help)
-                    printf "Usage: prj init [<env>] [-l|--lang <python|rust>]\n"
+                    printf "Usage: prj init <name> [-l|--lang <python|rust>] [-e|--env <env>]\n"
                     return 0
                     ;;
                 -*) shift ;;
-                *) env="$1"; shift ;;
+                *) if [[ -z "$name" ]]; then name="$1"; fi; shift ;;
             esac
         done
-        local root="" name=""
+        local root=""
         if __prj_find_root "" "$lang"; then
             root="$__PRJ_ROOT"
             if [[ -z "$lang" ]]; then lang="$__PRJ_LANG"; fi
@@ -458,12 +458,8 @@ __helper__() {
             return 1
         fi
 
-        if [[ -f "$root/${__PRJ_MANIFESTS[$lang]}" ]]; then
-            name=$(__prj_${lang}_name "$root")
-        fi
         if [[ -z "$name" ]]; then
             name="${root##*/}"
-            if [[ -n "$env" && "$env" != "main" ]]; then name="$env"; fi
         fi
 
         __prj_${lang}_init "$root" "$name" "$env" || return 1

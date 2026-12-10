@@ -77,11 +77,13 @@ prj lang detect
 ## 1. Initialize a Project (`prj init`)
 
 ```bash
-prj init [<env>] [-l|--lang <python|rust>]
+prj init <name> [-l|--lang <python|rust>] [-e|--env <env>]
 ```
 
-- In an existing project, the detected language and project name are reused.
-- In an empty directory, the language defaults to `python` unless `-l|--lang` is given.
+- `<name>` is the project name written to the manifest when the project is created.
+- If `<name>` is omitted, the directory name is used.
+- The language is detected from an existing manifest, or defaults to `python` for a new project; use `-l|--lang` to select a specific language.
+- `-e|--env` selects an alternate environment suffix; the default is `main`.
 - Python creates `pyproject.toml`, `.env`, `requirements.txt`, and `.venv` (or their `<env>`-suffixed variants).
 - Rust creates `Cargo.toml`, `src/main.rs` (when no `src/main.rs` or `src/lib.rs` exists), and `.env`.
 - The project is registered in `$OMNIRC` with its language and directory.

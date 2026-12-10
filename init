@@ -13,7 +13,7 @@ __prj__() {
 USAGE:
     prj [action] [flags]
 ACTIONS:
-    init .................... initialize an environment
+    init .................... initialize a project (init <name> -l <language>)
     provider ................ manage providers
     proj .................... manage projects (set, ls, rm, build, push, version)
     lib ..................... manage libraries (install, uninstall, update, access)
