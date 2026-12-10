@@ -1,51 +1,61 @@
 #! /bin/bash
 
-_PY_DIR_RAW="${BASH_SOURCE[0]%/*}"
-[[ "$_PY_DIR_RAW" == "${BASH_SOURCE[0]}" ]] && _PY_DIR_RAW="."
-_PY_DIR="$(cd "$_PY_DIR_RAW" && pwd)"
+_PRJ_DIR_RAW="${BASH_SOURCE[0]%/*}"
+[[ "$_PRJ_DIR_RAW" == "${BASH_SOURCE[0]}" ]] && _PRJ_DIR_RAW="."
+_PRJ_DIR="$(cd "$_PRJ_DIR_RAW" && pwd)"
 
-__py__() {
-    __load script helper --from "$_PY_DIR/mods"
+__prj__() {
+    __load script helper --from "$_PRJ_DIR/mods"
+    __prj_load_langs
 
-    __py__.__help__() {
+    __prj__.__help__() {
         cat <<'EOF' >&2
 USAGE:
-    py [action] [flags]
+    prj [action] [flags]
 ACTIONS:
     init .................... initialize an environment
     provider ................ manage providers
     proj .................... manage projects (set, ls, rm, build, push, version)
     lib ..................... manage libraries (install, uninstall, update, access)
     dep ..................... manage dependencies (add, rm, ls)
+    lang .................... list supported languages and detect the current one
     x, exec, run ............ execute some file or command
 FLAGS:
     -e, --env ..................... exec action in some environment
     -p, --proj, --project ......... exec action for a specific project
+    -l, --lang .................... explicitly select a language (python, rust)
 EOF
     }
 
-    __py__.__aliases__() {
-        alias px="py exec"
+    __prj__.__aliases__() {
+        alias p="prj"
+        alias px="p run"
     }
 
-    __py__.__compl__() {
+    __prj__.__compl__() {
         local cur="${COMP_WORDS[COMP_CWORD]:-}"
         local prev="${COMP_WORDS[COMP_CWORD-1]:-}"
         local raw_cmd="${COMP_WORDS[1]:-}"
         local cmd="$raw_cmd"
-        
+
         case "$raw_cmd" in
-            init) cmd="init" ;;
+            init|reinit) cmd="init" ;;
             provider) cmd="provider" ;;
             proj) cmd="proj" ;;
             lib) cmd="lib" ;;
             dep) cmd="dep" ;;
+            lang|languages) cmd="lang" ;;
             exec|run|x) cmd="exec" ;;
             help|-h|--help) cmd="help" ;;
         esac
 
         if [[ $COMP_CWORD -eq 1 ]]; then
-            COMPREPLY=($(compgen -W "init reinit provider proj lib dep exec build push version" -- "$cur"))
+            COMPREPLY=($(compgen -W "init reinit provider proj lib dep lang exec build push version" -- "$cur"))
+            return 0
+        fi
+
+        if [[ "$prev" == "-l" || "$prev" == "--lang" ]]; then
+            COMPREPLY=($(compgen -W "${__PRJ_LANGS[*]}" -- "$cur"))
             return 0
         fi
 
@@ -60,17 +70,17 @@ EOF
                     COMPREPLY=($(compgen -W "set new ls rm build push publish version" -- "$cur"))
                 elif [[ "$prev" == "version" || "$prev" == "v" ]]; then
                     if [[ "$cur" == -* ]]; then
-                        COMPREPLY=($(compgen -W "--from --help" -- "$cur"))
+                        COMPREPLY=($(compgen -W "--from --help --lang" -- "$cur"))
                     else
                         COMPREPLY=($(compgen -W "up down" -- "$cur"))
                     fi
                 elif [[ "$prev" == "push" || "$prev" == "publish" ]]; then
                     if [[ "$cur" == -* ]]; then
-                        COMPREPLY=($(compgen -W "--registry --env --user --pass --url --help" -- "$cur"))
+                        COMPREPLY=($(compgen -W "--registry --env --user --pass --url --help --lang" -- "$cur"))
                     fi
                 elif [[ "$prev" == "build" ]]; then
                     if [[ "$cur" == -* ]]; then
-                        COMPREPLY=($(compgen -W "--env --help" -- "$cur"))
+                        COMPREPLY=($(compgen -W "--env --help --lang" -- "$cur"))
                     fi
                 elif [[ $COMP_CWORD -eq 4 && "${COMP_WORDS[COMP_CWORD-2]}" == "version" ]]; then
                     if [[ "$prev" == "up" || "$prev" == "down" ]]; then
@@ -84,30 +94,33 @@ EOF
                 if [[ $COMP_CWORD -eq 2 ]]; then
                     COMPREPLY=($(compgen -W "install uninstall update access sync" -- "$cur"))
                 elif [[ "$cur" == -* ]]; then
-                    COMPREPLY=($(compgen -W "--from --as --project --version" -- "$cur"))
+                    COMPREPLY=($(compgen -W "--from --as --project --version --lang" -- "$cur"))
                 elif [[ "$prev" == "u" || "$prev" == "uninstall" || "$prev" == "up" || "$prev" == "update" ]]; then
-                    local lock_pkgs=""
-                    if [[ -f py.lock ]]; then
-                        local line pkg
+                    local lock_pkgs="" lock line pkg
+                    for lock in prj.lock py.lock; do
+                        [[ -f "$lock" ]] || continue
                         while IFS= read -r line || [[ -n "$line" ]]; do
-                            if [[ "$line" == PY_LIB\[* ]]; then
+                            if [[ "$line" == PRJ_LIB\[* || "$line" == PY_LIB\[* ]]; then
                                 pkg="${line#*\[\"}"
                                 pkg="${pkg%%\"\]*}"
                                 lock_pkgs="${lock_pkgs}${lock_pkgs:+ }${pkg}"
                             fi
-                        done < py.lock
-                    fi
+                        done < "$lock"
+                    done
                     COMPREPLY=($(compgen -W "$lock_pkgs" -- "$cur"))
                 elif [[ "$prev" == "i" || "$prev" == "install" ]]; then
-                    local dep_pkgs="" pyproject="" root_dir="$PWD"
+                    local dep_pkgs="" manifest="" root_dir="$PWD"
                     while [[ -n "$root_dir" && "$root_dir" != "/" ]]; do
                         if [[ -f "$root_dir/pyproject.toml" ]]; then
-                            pyproject="$root_dir/pyproject.toml"
+                            manifest="$root_dir/pyproject.toml"
+                            break
+                        elif [[ -f "$root_dir/Cargo.toml" ]]; then
+                            manifest="$root_dir/Cargo.toml"
                             break
                         fi
                         root_dir="${root_dir%/*}"
                     done
-                    if [[ -f "$pyproject" ]]; then
+                    if [[ "$manifest" == *.toml ]]; then
                         local in_deps=0 line spec
                         while IFS= read -r line || [[ -n "$line" ]]; do
                             [[ "$line" =~ ^[[:space:]]*dependencies[[:space:]]*= ]] && in_deps=1
@@ -117,8 +130,16 @@ EOF
                                     spec="${BASH_REMATCH[1]}"
                                     dep_pkgs="${dep_pkgs}${dep_pkgs:+ }${spec%%[<>=!@]*}"
                                 fi
+                            elif [[ "$line" =~ ^[[:space:]]*\[dependencies\] ]]; then
+                                local in_rust=1
+                                continue
+                            elif (( ${in_rust:-0} == 1 )); then
+                                [[ "$line" == "["* ]] && in_rust=0
+                                if [[ "$line" =~ ^[[:space:]]*([A-Za-z0-9_-]+)[[:space:]]*= ]]; then
+                                    dep_pkgs="${dep_pkgs}${dep_pkgs:+ }${BASH_REMATCH[1]}"
+                                fi
                             fi
-                        done < "$pyproject"
+                        done < "$manifest"
                     fi
                     COMPREPLY=($(compgen -W "$dep_pkgs" -- "$cur"))
                 fi
@@ -127,31 +148,36 @@ EOF
                 if [[ $COMP_CWORD -eq 2 ]]; then
                     COMPREPLY=($(compgen -W "add rm ls" -- "$cur"))
                 elif [[ "$cur" == -* ]]; then
-                    COMPREPLY=($(compgen -W "--project" -- "$cur"))
+                    COMPREPLY=($(compgen -W "--project --lang" -- "$cur"))
+                fi
+                ;;
+            lang)
+                if [[ $COMP_CWORD -eq 2 ]]; then
+                    COMPREPLY=($(compgen -W "ls detect" -- "$cur"))
                 fi
                 ;;
         esac
-    }   
+    }
 
-    py() {
-        local cmd="$1"
-        [[ -z "$cmd" || "$cmd" == "--help" || "$cmd" == "-h" ]] && { __py__.__help__; return 0; }
+    prj() {
+        local cmd="${1:-}"
+        [[ -z "$cmd" || "$cmd" == "--help" || "$cmd" == "-h" ]] && { __prj__.__help__; return 0; }
         shift
 
         case "$cmd" in
-            init) __py_helper_init "$@" ;;
-            reinit) __py_helper_reinit "$@" ;;
-            provider) __py_helper_provider "$@" ;;
-            proj) __py_helper_proj "$@" ;;
-            lib) __py_helper_lib "$@" ;;
-            dep) __py_helper_dep "$@" ;;
-            x|exec|run) __py_helper_exec "$@" ;;
-            *) __log "Option '$cmd' not defined." -t error -l py; return 1 ;;
+            init|reinit) __prj_helper_init "$@" ;;
+            provider) __prj_helper_provider "$@" ;;
+            proj) __prj_helper_proj "$@" ;;
+            lib) __prj_helper_lib "$@" ;;
+            dep) __prj_helper_dep "$@" ;;
+            lang|languages) __prj_helper_lang "$@" ;;
+            x|exec|run) __prj_helper_run "$@" ;;
+            *) __log "Option '$cmd' not defined." -t error -l prj; return 1 ;;
         esac
     }
 
-    __py__.__init__() {
-        __compl py
-        __aliases py
+    __prj__.__init__() {
+        __compl prj
+        __aliases prj
     }
 }

@@ -1,0 +1,806 @@
+#! /bin/bash
+#
+# Python language implementation for prj.
+#
+# Interface implemented (see README.md):
+#   __prj_python_manifest
+#   __prj_python_init <root> <name> <env>
+#   __prj_python_name <root>
+#   __prj_python_version_get <root>
+#   __prj_python_version_set <root> <version>
+#   __prj_python_build <root> <env> [args...]
+#   __prj_python_publish <root> <env> [args...]
+#   __prj_python_run <root> <env> [args...]
+#   __prj_python_lib <root> <proj> <env> <action> [args...]
+#   __prj_python_dep <root> <proj> <env> <action> [args...]
+
+__prj_python_description() {
+    echo "Python (venv, pip, PyPI)"
+}
+
+__prj_python_manifest() {
+    echo "pyproject.toml"
+}
+
+__prj_python_env_dir() {
+    local root="$1" env="$2"
+    echo "${root}/.venv${env:+.${env}}"
+}
+
+__prj_python_site_dir() {
+    local root="$1" env="$2" envdir py_dir d
+    envdir=$(__prj_python_env_dir "$root" "$env")
+    py_dir=""
+    if [[ -d "$envdir/lib" ]]; then
+        for d in "$envdir/lib"/python*; do
+            if [[ -d "$d" ]]; then
+                py_dir="$d"
+                break
+            fi
+        done
+    fi
+    if [[ -z "$py_dir" ]]; then
+        echo "${envdir}/lib/python/site-packages"
+    else
+        echo "${py_dir}/site-packages"
+    fi
+}
+
+__prj_python_load_lock() {
+    local root="$1" lock="$1/prj.lock" old="$1/py.lock" k
+    declare -gA PRJ_LIB 2>/dev/null || true
+    if [[ -f "$lock" ]]; then
+        source "$lock"
+    fi
+    if [[ -f "$old" ]]; then
+        declare -gA PY_LIB 2>/dev/null || true
+        source "$old"
+        for k in "${!PY_LIB[@]}"; do
+            [[ -z "${PRJ_LIB[$k]:-}" ]] && PRJ_LIB["$k"]="${PY_LIB[$k]}"
+        done
+    fi
+}
+
+__prj_python_save_lock() {
+    local root="$1" k
+    declare -gA PRJ_LIB 2>/dev/null || true
+    {
+        echo "declare -gA PRJ_LIB 2>/dev/null || true"
+        for k in "${!PRJ_LIB[@]}"; do echo "PRJ_LIB[\"$k\"]=\"${PRJ_LIB[$k]}\""; done
+    } > "$root/prj.lock"
+}
+
+__prj_python_init() {
+    local root="$1" name="$2" env="$3"
+    local pyproject="$root/pyproject.toml"
+    if [[ ! -f "$pyproject" ]]; then
+        cat > "$pyproject" <<EOF
+[project]
+name = "$name"
+version = "0.0.0"
+description = ""
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["${name}*"]
+EOF
+    fi
+
+    local envfile="$root/.env${env:+.${env}}"
+    [[ -f "$envfile" ]] || : > "$envfile"
+    local req_file="$root/requirements${env:+.${env}}.txt"
+    [[ -f "$req_file" ]] || : > "$req_file"
+
+    local envdir="$root/.venv${env:+.${env}}"
+    mkdir -p "$envdir/bin"
+
+    local python_bin
+    if ! python_bin=$(command -v python3); then
+        __log "python3 not found." -t error -l prj
+        return 1
+    fi
+    local py_raw_ver py_ver
+    py_raw_ver=$("$python_bin" -V 2>&1)
+    py_raw_ver="${py_raw_ver#Python }"
+    py_ver="${py_raw_ver%.*}"
+
+    mkdir -p "$envdir/lib/python${py_ver}/site-packages"
+    ln -sf "$python_bin" "$envdir/bin/python3"
+    ln -sf "$python_bin" "$envdir/bin/python"
+}
+
+__prj_python_name() {
+    local manifest="$1/pyproject.toml"
+    [[ -f "$manifest" ]] || return 1
+    awk -F'"' '/^[[:space:]]*name[[:space:]]*=[[:space:]]*"/ {print $2; exit}' "$manifest"
+}
+
+__prj_python_version_get() {
+    local manifest="$1/pyproject.toml" line
+    [[ -f "$manifest" ]] || return 1
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" =~ ^[[:space:]]*version[[:space:]]*=[[:space:]]*\"([^\"]+)\" ]]; then
+            echo "${BASH_REMATCH[1]}"
+            return 0
+        fi
+    done < "$manifest"
+    return 1
+}
+
+__prj_python_version_set() {
+    local root="$1" new="$2" manifest="$1/pyproject.toml" line replaced=0
+    [[ -f "$manifest" ]] || return 1
+    local tmp="${manifest}.tmp"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if (( replaced == 0 )) && [[ "$line" =~ ^([[:space:]]*)version[[:space:]]*=[[:space:]]*\"[^\"]+\"(,?[[:space:]]*)$ ]]; then
+            printf "%sversion = \"%s\"%s\n" "${BASH_REMATCH[1]}" "$new" "${BASH_REMATCH[2]}"
+            replaced=1
+        else
+            printf "%s\n" "$line"
+        fi
+    done < "$manifest" > "$tmp" && mv "$tmp" "$manifest"
+    (( replaced ))
+}
+
+__prj_python_build() {
+    local root="$1" env="$2"; shift 2
+    local pyproject="$root/pyproject.toml"
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -e|--env) env="$2"; shift 2 ;;
+            -h|--help)
+                printf "Usage: prj proj build [options]\nBuild the current Python package\n\nOptions:\n  -e, --env <env>        Specify environment\n  -h, --help             Show this help message\n"
+                return 0
+                ;;
+            *)
+                printf "prj:error: Unknown option: %s\n" "$1" >&2
+                return 1
+                ;;
+        esac
+    done
+    if [[ ! -f "$pyproject" ]]; then
+        printf "prj:error: pyproject.toml not found.\n" >&2
+        return 1
+    fi
+    printf "prj:info: Cleaning previous builds...\n"
+    rm -rf "$root/build" "$root/dist" "$root"/*.egg-info 2>/dev/null
+    mkdir -p "$root/dist"
+    local name version description include_str in_find=0 line
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%%#*}"
+        [[ -z "$line" ]] && continue
+
+        [[ "$line" =~ ^[[:space:]]*name[[:space:]]*=[[:space:]]*[\"\']([^\"\']+)[\"\'] ]] && name="${BASH_REMATCH[1]}"
+        [[ "$line" =~ ^[[:space:]]*version[[:space:]]*=[[:space:]]*[\"\']([^\"\']+)[\"\'] ]] && version="${BASH_REMATCH[1]}"
+        [[ "$line" =~ ^[[:space:]]*description[[:space:]]*=[[:space:]]*[\"\']([^\"\']+)[\"\'] ]] && description="${BASH_REMATCH[1]}"
+        if [[ "$line" == "[tool.setuptools.packages.find]"* ]]; then
+            in_find=1
+            continue
+        fi
+
+        if (( in_find )); then
+            if [[ "$line" == "["* ]]; then
+                in_find=0
+            elif [[ "$line" =~ ^[[:space:]]*include[[:space:]]*=[[:space:]]*\[(.*)\] ]]; then
+                include_str="${BASH_REMATCH[1]}"
+                include_str="${include_str//\"/}"
+                include_str="${include_str//\'/}"
+                include_str="${include_str//,/ }"
+            fi
+        fi
+    done < "$pyproject"
+    name="${name:-${root##*/}}"
+    name="${name//-/_}"
+    version="${version:-0.1.0}"
+    description="${description:-}"
+    local -a patterns=()
+    if [[ -n "$include_str" ]]; then
+        read -ra patterns <<< "$include_str"
+    fi
+    if [[ ${#patterns[@]} -eq 0 ]]; then
+        printf "prj:warn: No [tool.setuptools.packages.find.include] patterns found; no packages will be copied.\n" >&2
+    fi
+    printf "prj:info: Creating source distribution...\n"
+    local temp_dir="$root/dist/${name}-${version}"
+    mkdir -p "$temp_dir"
+    cp "$pyproject" "$temp_dir/"
+    local meta
+    shopt -s nullglob
+    for meta in "$root"/README* "$root"/LICENSE*; do
+        [[ -f "$meta" ]] && cp "$meta" "$temp_dir/"
+    done
+    shopt -u nullglob
+    local entry base pat matched
+    for entry in "$root"/*; do
+        [[ -d "$entry" ]] || continue
+        base="${entry##*/}"
+        case "$base" in
+            dist|build|.venv*|.git|__pycache__|*.egg-info) continue ;;
+        esac
+        matched=false
+        for pat in "${patterns[@]}"; do
+            if [[ "$base" == $pat ]]; then
+                matched=true
+                break
+            fi
+        done
+        $matched || continue
+        if [[ -f "$entry/__init__.py" ]]; then
+            cp -r "$entry" "$temp_dir/"
+        else
+            printf "prj:warn: Directory '%s' matches include pattern but has no __init__.py; skipping.\n" "$base" >&2
+        fi
+    done
+    printf "Metadata-Version: 2.1\nName: %s\nVersion: %s\nSummary: %s\n" \
+        "${name}" "${version}" "${description}" > "$temp_dir/PKG-INFO"
+    cd "$root/dist" || return 1
+    tar -czf "${name}-${version}.tar.gz" "${name}-${version}" >/dev/null 2>&1
+    local ret=$?
+    cd "$root" || return 1
+    if [[ $ret -eq 0 && -f "$root/dist/${name}-${version}.tar.gz" ]]; then
+        rm -rf "$temp_dir"
+        printf "prj:success: Source distribution built successfully: %s-%s.tar.gz\n" "$name" "$version"
+    else
+        printf "prj:error: Failed to create source distribution.\n" >&2
+        rm -rf "$temp_dir" 2>/dev/null
+        return 1
+    fi
+}
+
+__prj_python_publish() {
+    local root="$1" env="$2"; shift 2
+    local pyproject="$root/pyproject.toml"
+    local registry="" repo_url="" username="" password=""
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -r|--registry) registry="$2"; shift 2 ;;
+            -e|--env) env="$2"; shift 2 ;;
+            -u|--username|--user) username="$2"; shift 2 ;;
+            -p|--password|--pass) password="$2"; shift 2 ;;
+            --repo-url|--url) repo_url="$2"; shift 2 ;;
+            -h|--help)
+                printf "Usage: prj proj push [options]\nPublish the built package to a registry\n\nOptions:\n  -r, --registry <name>  Registry name (pypi|testpypi|URL)\n  -e, --env <env>        Specify environment\n  -u, --username <user>  Username for authentication\n  -p, --password <pass>  Password for authentication\n  --repo-url <url>       Direct repository URL\n  -h, --help             Show this help message\n"
+                return 0
+                ;;
+            *)
+                printf "prj:error: Unknown option: %s\n" "$1" >&2
+                return 1
+                ;;
+        esac
+    done
+
+    if [[ ! -f "$pyproject" ]]; then
+        printf "prj:error: pyproject.toml not found.\n" >&2
+        return 1
+    fi
+
+    shopt -s nullglob
+    local dist_files=("$root/dist/"*.tar.gz "$root/dist/"*.whl)
+    shopt -u nullglob
+
+    if [[ ${#dist_files[@]} -eq 0 ]]; then
+        printf "prj:error: No built packages found. Run 'prj proj build' first.\n" >&2
+        return 1
+    fi
+
+    local package_name="" package_version="" package_summary="" line
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ -z "$package_name" && "$line" =~ ^[[:space:]]*name[[:space:]]*=[[:space:]]*[\"\']([^\"\']+)[\"\'] ]]; then
+            package_name="${BASH_REMATCH[1]}"
+        elif [[ -z "$package_version" && "$line" =~ ^[[:space:]]*version[[:space:]]*=[[:space:]]*[\"\']([^\"\']+)[\"\'] ]]; then
+            package_version="${BASH_REMATCH[1]}"
+        elif [[ -z "$package_summary" && "$line" =~ ^[[:space:]]*description[[:space:]]*=[[:space:]]*[\"\']([^\"\']+)[\"\'] ]]; then
+            package_summary="${BASH_REMATCH[1]}"
+        fi
+    done < "$pyproject"
+
+    package_name=${package_name:-${root##*/}}
+    package_version=${package_version:-"0.1.0"}
+    package_summary=${package_summary:-""}
+
+    local upload_url="$repo_url"
+    if [[ -n "$registry" && -z "$upload_url" ]]; then
+        case "$registry" in
+            pypi|pyPi|PyPI) upload_url="https://upload.pypi.org/legacy/" ;;
+            testpypi|test)  upload_url="https://test.pypi.org/legacy/" ;;
+            *)              upload_url="$registry" ;;
+        esac
+    fi
+    if [[ -z "$upload_url" ]]; then
+        upload_url="https://upload.pypi.org/legacy/"
+        printf "prj:warn: No registry specified, using PyPI by default.\n" >&2
+    fi
+
+    local curl_auth=() has_auth=0
+    if [[ -n "$username" && -n "$password" ]]; then
+        curl_auth=(-u "${username}:${password}")
+        has_auth=1
+    elif [[ -n "$PYPI_API_TOKEN" ]]; then
+        curl_auth=(-u "__token__:${PYPI_API_TOKEN}")
+        has_auth=1
+    fi
+
+    if (( has_auth == 0 )); then
+        printf "prj:warn: No authentication provided. You may need to provide credentials.\n" >&2
+    fi
+
+    printf "prj:info: Publishing package to %s...\n" "$upload_url"
+
+    local upload_success=0 dist_file
+    for dist_file in "${dist_files[@]}"; do
+        local filename="${dist_file##*/}"
+        local filetype="sdist" pyversion="source"
+
+        if [[ "$filename" == *.whl ]]; then
+            filetype="bdist_wheel"
+            pyversion=""
+        fi
+
+        local sha256_digest _
+        if command -v sha256sum >/dev/null 2>&1; then
+            read -r sha256_digest _ < <(sha256sum "$dist_file")
+        elif command -v shasum >/dev/null 2>&1; then
+            read -r sha256_digest _ < <(shasum -a 256 "$dist_file")
+        else
+            printf "prj:error: Neither 'sha256sum' nor 'shasum' found. Cannot compute SHA256 digest.\n" >&2
+            return 1
+        fi
+
+        printf "prj:info: Uploading %s...\n" "$filename"
+
+        local curl_output http_code curl_exit_code
+        curl_output=$(curl -sS -w "\n%{http_code}" \
+            "${curl_auth[@]}" \
+            -F ":action=file_upload" \
+            -F "protocol_version=1" \
+            -F "metadata_version=2.1" \
+            -F "name=${package_name}" \
+            -F "version=${package_version}" \
+            -F "summary=${package_summary}" \
+            -F "filetype=${filetype}" \
+            -F "pyversion=${pyversion}" \
+            -F "sha256_digest=${sha256_digest}" \
+            -F "content=@${dist_file}" \
+            "$upload_url" 2>&1)
+
+        curl_exit_code=$?
+        http_code="${curl_output##*$'\n'}"
+        curl_output="${curl_output%$'\n'*}"
+
+        if [[ $curl_exit_code -eq 0 && ($http_code -eq 200 || $http_code -eq 201) ]]; then
+            printf "prj:success: Successfully uploaded %s\n" "$filename"
+            upload_success=1
+        else
+            printf "prj:error: Failed to upload %s\n" "$filename" >&2
+            printf "prj:error: HTTP status code: %s\n" "$http_code" >&2
+            if [[ $http_code -eq 401 ]]; then
+                printf "prj:error: Authentication failed. Check your credentials or API token.\n" >&2
+            elif [[ $http_code -eq 403 ]]; then
+                printf "prj:error: Forbidden. You may not have permission to upload this package.\n" >&2
+            elif [[ $http_code -eq 400 ]]; then
+                printf "prj:error: Bad request. Check package name, version, dist file, and that this version isn't already uploaded.\n%s\n" "$curl_output" >&2
+            elif [[ $http_code -eq 405 ]]; then
+                printf "prj:error: Method not allowed - often caused by wrong fields to the legacy endpoint.\n" >&2
+            else
+                printf "prj:error: Response from server:\n%s\n" "$curl_output" >&2
+            fi
+        fi
+    done
+
+    if (( upload_success == 1 )); then
+        printf "prj:success: Package published successfully.\n"
+    else
+        printf "prj:error: Failed to publish package.\n" >&2
+        return 1
+    fi
+}
+
+__prj_python_run() {
+    local root="$1" env="$2"; shift 2
+    [[ $# -eq 0 ]] && return 1
+
+    local venv venv_bin site_dir py_bin
+    venv=$(__prj_python_env_dir "$root" "$env")
+    venv_bin="$venv/bin"
+    site_dir="$(__prj_python_site_dir "$root" "$env")"
+
+    if [[ -x "$venv_bin/python3" ]]; then
+        py_bin="$venv_bin/python3"
+    elif [[ -x "$venv_bin/python" ]]; then
+        py_bin="$venv_bin/python"
+    else
+        py_bin="python3"
+    fi
+
+    if [[ "$1" == *.py ]]; then
+        [[ ! -f "$1" ]] && { printf "prj:error: File not found: %s\n" "$1" >&2; return 1; }
+        VIRTUAL_ENV="$venv" PYTHONPATH="$root:$site_dir${PYTHONPATH:+:$PYTHONPATH}" PATH="$venv_bin:$PATH" "$py_bin" "$@"
+    else
+        PATH="$venv_bin:$PATH" command -v "$1" >/dev/null 2>&1 || { printf "prj:error: Command not found: %s\n" "$1" >&2; return 127; }
+        VIRTUAL_ENV="$venv" PYTHONPATH="$root:$site_dir${PYTHONPATH:+:$PYTHONPATH}" PATH="$venv_bin:$PATH" "$@"
+    fi
+}
+
+__prj_python_lib() {
+    local root="$1" proj="$2" env="$3" action="$4"; shift 4
+    case "$action" in
+        i|install) __prj_python_lib_install "$root" "$proj" "$env" "$@" ;;
+        u|uninstall) __prj_python_lib_uninstall "$root" "$proj" "$env" "$@" ;;
+        up|update) __prj_python_lib_update "$root" "$proj" "$env" "$@" ;;
+        access|.) __prj_python_lib_access "$root" "$proj" "$env" "$@" ;;
+        ls|list) __prj_python_lib_ls "$root" "$proj" "$env" "$@" ;;
+        sync) __prj_python_lib_sync "$root" "$proj" "$env" "$@" ;;
+        *) __log "Unknown lib command." -t error -l prj; return 1 ;;
+    esac
+}
+
+__prj_python_lib_sync() {
+    local root="$1" proj="$2" env="$3"; shift 3
+    local src="" dst=""
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -f|--from) src="$2"; shift 2 ;;
+            -t|--to) dst="$2"; shift 2 ;;
+            -*) shift ;;
+            *)
+                if [[ -z "$src" ]]; then src="$1"
+                elif [[ -z "$dst" ]]; then dst="$1"
+                fi
+                shift
+                ;;
+        esac
+    done
+
+    [[ -z "$src" || -z "$dst" ]] && return 1
+
+    if [[ "$src" == "lock" && "$dst" == "omnirc" ]]; then
+        __prj_python_load_lock "$root"
+        __prj_load_omnirc
+        local new_libs="" k
+        for k in "${!PRJ_LIB[@]}"; do
+            new_libs="${new_libs}${new_libs:+ }$k"
+        done
+        PRJ_PROJ_LIBS["$proj"]="$new_libs"
+        __prj_save_omnirc
+        __log "Synced libs from lock to omnirc for '$proj'." -t success -l prj
+    elif [[ "$src" == "omnirc" && "$dst" == "lock" ]]; then
+        __prj_load_omnirc
+        local cur_libs="${PRJ_PROJ_LIBS[$proj]:-}" lib
+        __prj_python_load_lock "$root"
+        for lib in $cur_libs; do
+            [[ -z "${PRJ_LIB[$lib]:-}" ]] && PRJ_LIB["$lib"]="lib:${lib},provider:pypi,version:latest"
+        done
+        __prj_python_save_lock "$root"
+        __log "Synced libs from omnirc to lock for '$proj'." -t success -l prj
+    fi
+}
+
+__prj_python_lib_ls() {
+    local root="$1" proj="$2" env="$3"; shift 3
+    __prj_load_omnirc
+    local cur_libs="${PRJ_PROJ_LIBS[$proj]:-}"
+    local -A seen=()
+    local unique=""
+    local lib
+    for lib in $cur_libs; do
+        if [[ -z "${seen[$lib]:-}" ]]; then
+            seen["$lib"]=1
+            unique="${unique}${unique:+ }$lib"
+        fi
+    done
+    if [[ "$cur_libs" != "$unique" ]]; then
+        PRJ_PROJ_LIBS["$proj"]="$unique"
+        __prj_save_omnirc
+    fi
+    echo "Libraries for '$proj': ${unique:-None}"
+}
+
+__prj_python_lib_install() {
+    local root="$1" proj="$2" env="$3"; shift 3
+    local lib="" from_prov="" as_name="" version="latest"
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -f|--from) from_prov="$2"; shift 2 ;;
+            -a|--as) as_name="$2"; shift 2 ;;
+            --version) version="$2"; shift 2 ;;
+            -*) shift 2 ;;
+            *) lib="$1"; shift 1 ;;
+        esac
+    done
+    [[ -z "$lib" ]] && return 1
+    [[ -z "$from_prov" ]] && { [[ "$lib" == */* ]] && from_prov="github" || from_prov="pypi"; }
+    [[ -z "$as_name" ]] && as_name="${lib##*/}"
+
+    local target="$lib"
+    if [[ "$from_prov" == "github" ]]; then
+        target="git+https://github.com/${lib}.git"
+        [[ "$version" != "latest" ]] && target="${target}@${version}"
+    elif [[ "$version" != "latest" ]]; then
+        target="${lib}==${version}"
+    fi
+
+    local site_dir
+    site_dir=$(__prj_python_site_dir "$root" "$env")
+
+    local venv_bin="$root/.venv${env:+.${env}}/bin"
+    local ret=0
+
+    if [[ -x "$venv_bin/pip" ]]; then
+        "$venv_bin/pip" install --upgrade --break-system-packages --target "$site_dir" "$target" || ret=$?
+    elif [[ -x "$venv_bin/python3" ]]; then
+        "$venv_bin/python3" -m pip install --upgrade --break-system-packages --target "$site_dir" "$target" || ret=$?
+    else
+        python3 -m pip install --upgrade --break-system-packages --target "$site_dir" "$target" || ret=$?
+    fi
+
+    if (( ret != 0 )); then
+        __log "Failed to install library '$as_name'." -t error -l prj
+        return "$ret"
+    fi
+
+    __prj_python_load_lock "$root"
+    PRJ_LIB["$as_name"]="lib:${lib},provider:${from_prov},version:${version}"
+    __prj_python_save_lock "$root"
+
+    __prj_load_omnirc
+    local cur_libs="${PRJ_PROJ_LIBS[$proj]:-}"
+    if [[ " $cur_libs " != *" $as_name "* ]]; then
+        [[ -n "$cur_libs" ]] && cur_libs+=" "
+        PRJ_PROJ_LIBS["$proj"]="${cur_libs}${as_name}"
+        __prj_save_omnirc
+    fi
+
+    __log "Library '$as_name' registered and installed to project '$proj'." -t success -l prj
+}
+
+__prj_python_lib_uninstall() {
+    local root="$1" proj="$2" env="$3"; shift 3
+    local lib="$1"
+    [[ -z "$lib" ]] && return 1
+
+    __prj_python_load_lock "$root"
+    if [[ -n "${PRJ_LIB[$lib]:-}" ]]; then
+        unset 'PRJ_LIB[$lib]'
+        __prj_python_save_lock "$root"
+    fi
+
+    __prj_load_omnirc
+    local cur_libs="${PRJ_PROJ_LIBS[$proj]:-}"
+    local new_libs=""
+    local l
+    for l in $cur_libs; do
+        [[ "$l" != "$lib" ]] && new_libs="${new_libs}${new_libs:+ }$l"
+    done
+    PRJ_PROJ_LIBS["$proj"]="$new_libs"
+    __prj_save_omnirc
+
+    __log "Library '$lib' removed from project '$proj'." -t success -l prj
+}
+
+__prj_python_lib_update() {
+    local root="$1" proj="$2" env="$3"; shift 3
+    local lib="$1"
+    [[ -z "$lib" ]] && return 1
+
+    local site_dir
+    site_dir=$(__prj_python_site_dir "$root" "$env")
+
+    local target="$lib"
+    local from_prov="pypi"
+    local version="latest"
+
+    __prj_python_load_lock "$root"
+    if [[ -n "${PRJ_LIB[$lib]:-}" ]]; then
+        local lib_info="${PRJ_LIB[$lib]}"
+        local extract="${lib_info##*lib:}"
+        local lib_val="${extract%%,*}"
+
+        extract="${lib_info##*provider:}"
+        from_prov="${extract%%,*}"
+
+        extract="${lib_info##*version:}"
+        version="${extract%%,*}"
+
+        if [[ "$from_prov" == "github" ]]; then
+            target="git+https://github.com/${lib_val}.git"
+            [[ "$version" != "latest" && -n "$version" ]] && target="${target}@${version}"
+        else
+            target="$lib_val"
+            [[ "$version" != "latest" && -n "$version" ]] && target="${target}==${version}"
+        fi
+    fi
+
+    local venv_bin="$root/.venv${env:+.${env}}/bin"
+    local ret=0
+
+    __log "Updating '$lib' in project '$proj'..." -t info -l prj
+
+    if [[ -x "$venv_bin/pip" ]]; then
+        "$venv_bin/pip" install --upgrade --break-system-packages --target "$site_dir" "$target" || ret=$?
+    elif [[ -x "$venv_bin/python3" ]]; then
+        "$venv_bin/python3" -m pip install --upgrade --break-system-packages --target "$site_dir" "$target" || ret=$?
+    else
+        python3 -m pip install --upgrade --break-system-packages --target "$site_dir" "$target" || ret=$?
+    fi
+
+    if (( ret != 0 )); then
+        __log "Failed to update library '$lib'." -t error -l prj
+        return "$ret"
+    fi
+
+    __log "Library '$lib' successfully updated." -t success -l prj
+}
+
+__prj_python_lib_access() {
+    local root="$1" proj="$2" env="$3"; shift 3
+    local dep_name="$1"
+    local site_pkg_dir
+    site_pkg_dir=$(__prj_python_site_dir "$root" "$env")
+    if [[ -d "$site_pkg_dir/$dep_name" ]]; then
+        cd "$site_pkg_dir/$dep_name" || return 1
+        "${SHELL:-bash}"
+    else
+        __log "Dependency '$dep_name' not found." -t error -l prj
+        return 1
+    fi
+}
+
+__prj_python_dep() {
+    local root="$1" proj="$2" env="$3" action="$4"; shift 4
+    case "$action" in
+        add) __prj_python_dep_add "$root" "$proj" "$env" "$@" ;;
+        rm|remove) __prj_python_dep_rm "$root" "$proj" "$env" "$@" ;;
+        ls|list) __prj_python_dep_ls "$root" "$proj" "$env" "$@" ;;
+        *) __log "Unknown dep command." -t error -l prj; return 1 ;;
+    esac
+}
+
+__prj_python_dep_add() {
+    local root="$1" proj="$2" env="$3"; shift 3
+    local dep_name="$1"
+    [[ -z "$dep_name" ]] && return 1
+
+    local pyproject="$root/pyproject.toml"
+    local req_file="$root/requirements${env:+.${env}}.txt"
+
+    if [[ -f "$pyproject" ]]; then
+        local tmp="${pyproject}.tmp"
+        awk -v spec="$dep_name" '
+            BEGIN { in_deps = 0; added = 0 }
+            $0 ~ /^[[:space:]]*dependencies[[:space:]]*=[[:space:]]*\[[[:space:]]*\][[:space:]]*$/ {
+                print "dependencies = ["
+                printf "    \"%s\",\n", spec
+                print "]"
+                added = 1
+                next
+            }
+            $0 ~ /^[[:space:]]*dependencies[[:space:]]*=/ && in_deps == 0 { in_deps = 1; print; next }
+            in_deps == 1 && $0 ~ /\]/ { printf "    \"%s\",\n", spec; added = 1; in_deps = 0; print; next }
+            { print }
+            END { if (added == 0) { print ""; print "dependencies = ["; printf "    \"%s\",\n", spec; print "]" } }
+        ' "$pyproject" > "$tmp" && mv "$tmp" "$pyproject"
+    fi
+
+    if [[ -f "$req_file" ]]; then
+        echo "$dep_name" >> "$req_file"
+    fi
+
+    __prj_load_omnirc
+    local cur_deps="${PRJ_PROJ_DEPS[$proj]:-}"
+    [[ -n "$cur_deps" ]] && cur_deps+=" "
+    PRJ_PROJ_DEPS["$proj"]="${cur_deps}${dep_name}"
+    __prj_save_omnirc
+
+    __log "Dependency '$dep_name' added to project '$proj'." -t success -l prj
+}
+
+__prj_python_dep_rm() {
+    local root="$1" proj="$2" env="$3"; shift 3
+    local dep_name="$1"
+    [[ -z "$dep_name" ]] && return 1
+
+    local pyproject="$root/pyproject.toml"
+    local req_file="$root/requirements${env:+.${env}}.txt"
+
+    if [[ -f "$pyproject" ]]; then
+        local tmp="${pyproject}.tmp"
+        awk -v spec="$dep_name" '
+            { if ($0 !~ "\""spec"\"") print $0 }
+        ' "$pyproject" > "$tmp" && mv "$tmp" "$pyproject"
+    fi
+
+    if [[ -f "$req_file" ]]; then
+        local tmp_req="${req_file}.tmp"
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            [[ "$line" != "$dep_name" ]] && printf "%s\n" "$line"
+        done < "$req_file" > "$tmp_req"
+        mv "$tmp_req" "$req_file"
+    fi
+
+    __prj_load_omnirc
+    local cur_deps="${PRJ_PROJ_DEPS[$proj]:-}"
+    local new_deps=""
+    local d
+    for d in $cur_deps; do
+        [[ "$d" != "$dep_name" ]] && new_deps="${new_deps}${new_deps:+ }$d"
+    done
+    PRJ_PROJ_DEPS["$proj"]="$new_deps"
+    __prj_save_omnirc
+
+    __log "Dependency '$dep_name' removed from project '$proj'." -t success -l prj
+}
+
+__prj_python_dep_ls() {
+    local root="$1" proj="$2" env="$3"; shift 3
+    local file="" mode="all"
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -i|--installed) mode="installed"; shift ;;
+            -m|--missing) mode="missing"; shift ;;
+            -o|--optional) mode="optional"; shift ;;
+            -a|--all) mode="all"; shift ;;
+            -*) shift ;;
+            *) file="$1"; shift ;;
+        esac
+    done
+
+    [[ -z "$file" ]] && file="$root/pyproject.toml"
+    [[ ! -f "$file" ]] && { __log "File not found: $file" -t error -l prj; return 1; }
+
+    local site_dir
+    site_dir=$(__prj_python_site_dir "$root" "$env")
+
+    local -a deps=()
+    if [[ "$file" == *.toml ]]; then
+        local in_deps=0 line spec
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            [[ "$line" =~ ^[[:space:]]*dependencies[[:space:]]*= ]] && in_deps=1
+            if (( in_deps == 1 )); then
+                [[ "$line" == *"]"* ]] && in_deps=0
+                if [[ "$line" =~ \"([^\"]+)\" ]]; then
+                    spec="${BASH_REMATCH[1]}"
+                    deps+=("${spec%%[<>=!@]*}")
+                fi
+            fi
+        done < "$file"
+    else
+        local line spec
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            [[ -z "$line" || "$line" == \#* ]] && continue
+            spec="${line%%[<>=!@]*}"
+            deps+=("$spec")
+        done < "$file"
+    fi
+
+    local d is_inst norm_d dist
+    for d in "${deps[@]}"; do
+        is_inst=0
+        norm_d="${d//-/_}"
+
+        if [[ -d "$site_dir/$d" || -d "$site_dir/$norm_d" ]]; then
+            is_inst=1
+        else
+            for dist in "$site_dir"/"$d"-*.dist-info "$site_dir"/"$norm_d"-*.dist-info; do
+                [[ -d "$dist" ]] && { is_inst=1; break; }
+            done
+        fi
+
+        if [[ "$mode" == "all" ]]; then
+            (( is_inst == 1 )) && printf "%s (installed)\n" "$d" || printf "%s (missing)\n" "$d"
+        elif [[ "$mode" == "installed" ]] && (( is_inst == 1 )); then
+            printf "%s\n" "$d"
+        elif [[ "$mode" == "missing" ]] && (( is_inst == 0 )); then
+            printf "%s\n" "$d"
+        fi
+    done
+}

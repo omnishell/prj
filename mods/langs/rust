@@ -1,0 +1,655 @@
+#! /bin/bash
+#
+# Rust language implementation for prj.
+#
+# Interface implemented (see README.md):
+#   __prj_rust_manifest
+#   __prj_rust_init <root> <name> <env>
+#   __prj_rust_name <root>
+#   __prj_rust_version_get <root>
+#   __prj_rust_version_set <root> <version>
+#   __prj_rust_build <root> <env> [args...]
+#   __prj_rust_publish <root> <env> [args...]
+#   __prj_rust_run <root> <env> [args...]
+#   __prj_rust_lib <root> <proj> <env> <action> [args...]
+#   __prj_rust_dep <root> <proj> <env> <action> [args...]
+
+__prj_rust_description() {
+    echo "Rust (cargo, crates.io)"
+}
+
+__prj_rust_manifest() {
+    echo "Cargo.toml"
+}
+
+__prj_rust_require_cargo() {
+    if ! command -v cargo >/dev/null 2>&1; then
+        __log "cargo not found." -t error -l prj
+        return 1
+    fi
+}
+
+__prj_rust_target_dir() {
+    local root="$1" env="$2"
+    if [[ -z "$env" || "$env" == "main" ]]; then
+        echo "${root}/target"
+    else
+        echo "${root}/target.${env}"
+    fi
+}
+
+__prj_rust_name() {
+    local manifest="$1/Cargo.toml" line in_pkg=0
+    [[ -f "$manifest" ]] || return 1
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" =~ ^[[:space:]]*\[([^]]+)\] ]]; then
+            if [[ "${BASH_REMATCH[1]}" == "package" ]]; then in_pkg=1; else in_pkg=0; fi
+            continue
+        fi
+        if (( in_pkg )) && [[ "$line" =~ ^[[:space:]]*name[[:space:]]*=[[:space:]]*[\"\']([^\"\']+)[\"\'] ]]; then
+            echo "${BASH_REMATCH[1]}"
+            return 0
+        fi
+    done < "$manifest"
+    return 1
+}
+
+__prj_rust_version_get() {
+    local manifest="$1/Cargo.toml" line in_pkg=0
+    [[ -f "$manifest" ]] || return 1
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" =~ ^[[:space:]]*\[([^]]+)\] ]]; then
+            if [[ "${BASH_REMATCH[1]}" == "package" ]]; then in_pkg=1; else in_pkg=0; fi
+            continue
+        fi
+        if (( in_pkg )) && [[ "$line" =~ ^[[:space:]]*version[[:space:]]*=[[:space:]]*[\"\']([^\"\']+)[\"\'] ]]; then
+            echo "${BASH_REMATCH[1]}"
+            return 0
+        fi
+    done < "$manifest"
+    return 1
+}
+
+__prj_rust_version_set() {
+    local root="$1" new="$2" manifest="$1/Cargo.toml" line in_pkg=0 replaced=0
+    [[ -f "$manifest" ]] || return 1
+    local tmp="${manifest}.tmp"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" =~ ^[[:space:]]*\[([^]]+)\] ]]; then
+            if [[ "${BASH_REMATCH[1]}" == "package" ]]; then in_pkg=1; else in_pkg=0; fi
+            printf "%s\n" "$line"
+            continue
+        fi
+        if (( in_pkg && replaced == 0 )) && [[ "$line" =~ ^([[:space:]]*)version[[:space:]]*=[[:space:]]*[\"\']([^\"\']+)[\"\']([[:space:]]*)$ ]]; then
+            printf "%sversion = \"%s\"%s\n" "${BASH_REMATCH[1]}" "$new" "${BASH_REMATCH[3]}"
+            replaced=1
+        else
+            printf "%s\n" "$line"
+        fi
+    done < "$manifest" > "$tmp" && mv "$tmp" "$manifest"
+    (( replaced ))
+}
+
+__prj_rust_init() {
+    local root="$1" name="$2" env="$3"
+    local manifest="$root/Cargo.toml"
+    if [[ ! -f "$manifest" ]]; then
+        cat > "$manifest" <<EOF
+[package]
+name = "$name"
+version = "0.0.0"
+edition = "2021"
+description = ""
+
+[dependencies]
+EOF
+    fi
+
+    if [[ ! -f "$root/src/main.rs" && ! -f "$root/src/lib.rs" ]]; then
+        mkdir -p "$root/src"
+        cat > "$root/src/main.rs" <<'EOF'
+fn main() {
+    println!("Hello, world!");
+}
+EOF
+    fi
+
+    local envfile="$root/.env${env:+.${env}}"
+    [[ -f "$envfile" ]] || : > "$envfile"
+
+    if command -v cargo >/dev/null 2>&1 && [[ ! -f "$root/Cargo.lock" ]]; then
+        (cd "$root" && cargo generate-lockfile >/dev/null 2>&1) || true
+    fi
+}
+
+__prj_rust_build() {
+    local root="$1" env="$2"; shift 2
+    local release=1
+    local -a cargo_args=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -e|--env) env="$2"; shift 2 ;;
+            -h|--help)
+                printf "Usage: prj proj build [options]\nBuild the current Rust package with cargo\n\nOptions:\n  -e, --env <env>        Isolate CARGO_TARGET_DIR under target.<env>\n  --debug                Build without --release\n  -h, --help             Show this help message\n"
+                return 0
+                ;;
+            --debug) release=0; shift ;;
+            *) cargo_args+=("$1"); shift ;;
+        esac
+    done
+    __prj_rust_require_cargo || return 1
+    local target_dir
+    target_dir=$(__prj_rust_target_dir "$root" "$env")
+    local -a cmd=(cargo build)
+    (( release )) && cmd+=(--release)
+    printf "prj:info: Building Rust project...\n"
+    (cd "$root" && CARGO_TARGET_DIR="$target_dir" "${cmd[@]}" "${cargo_args[@]}")
+}
+
+__prj_rust_publish() {
+    local root="$1" env="$2"; shift 2
+    local registry="" token="" dry=0 allow_dirty=0 no_verify=0
+    local -a extra=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -e|--env) env="$2"; shift 2 ;;
+            -r|--registry) registry="$2"; shift 2 ;;
+            -u|--user|--username) shift 2 ;;
+            -p|--pass|--password|--token) token="$2"; shift 2 ;;
+            --repo-url|--url)
+                __log "Rust publishing uses named cargo registries; use -r/--registry instead of --url." -t error -l prj
+                return 1
+                ;;
+            --dry-run) dry=1; shift ;;
+            --allow-dirty) allow_dirty=1; shift ;;
+            --no-verify) no_verify=1; shift ;;
+            -h|--help)
+                printf "Usage: prj proj push [options]\nPublish the current Rust crate to a cargo registry\n\nOptions:\n  -r, --registry <name>  Cargo registry name (default: crates.io)\n  -p, --token <token>    Registry token (or CARGO_REGISTRY_TOKEN)\n  --dry-run              Package and verify without uploading\n  --allow-dirty          Allow publishing with a dirty working tree\n  --no-verify            Do not verify the package before uploading\n  -h, --help             Show this help message\n"
+                return 0
+                ;;
+            *) extra+=("$1"); shift ;;
+        esac
+    done
+    __prj_rust_require_cargo || return 1
+    local -a cmd=(cargo publish)
+    [[ -n "$registry" ]] && cmd+=(--registry "$registry")
+    [[ -n "$token" ]] && cmd+=(--token "$token")
+    (( dry )) && cmd+=(--dry-run)
+    (( allow_dirty )) && cmd+=(--allow-dirty)
+    (( no_verify )) && cmd+=(--no-verify)
+    printf "prj:info: Publishing Rust crate...\n"
+    (cd "$root" && "${cmd[@]}" "${extra[@]}")
+}
+
+__prj_rust_run() {
+    local root="$1" env="$2"; shift 2
+    __prj_rust_require_cargo || return 1
+    local target_dir
+    target_dir=$(__prj_rust_target_dir "$root" "$env")
+
+    if [[ $# -eq 0 ]]; then
+        (cd "$root" && CARGO_TARGET_DIR="$target_dir" cargo run)
+        return
+    fi
+
+    local bin="$1"
+    if [[ "$bin" == "cargo" ]]; then
+        shift
+        (cd "$root" && CARGO_TARGET_DIR="$target_dir" cargo "$@")
+        return
+    fi
+
+    local candidate
+    for candidate in "$target_dir/debug/$bin" "$target_dir/release/$bin"; do
+        if [[ -x "$candidate" ]]; then
+            shift
+            "$candidate" "$@"
+            return
+        fi
+    done
+
+    if PATH="$target_dir/debug:$target_dir/release:$PATH" command -v "$bin" >/dev/null 2>&1; then
+        PATH="$target_dir/debug:$target_dir/release:$PATH" "$@"
+        return
+    fi
+
+    (cd "$root" && CARGO_TARGET_DIR="$target_dir" cargo run -- "$@")
+}
+
+__prj_rust_manifest_set() {
+    local manifest="$1" key="$2" spec="$3" section="${4:-dependencies}"
+    local tmp="${manifest}.tmp"
+    awk -v key="$key" -v spec="$spec" -v section="$section" '
+        BEGIN { in_sec = 0; found_sec = 0; done = 0 }
+        /^[[:space:]]*\[[^]]+\][[:space:]]*$/ {
+            if (in_sec && !done) { print key " = " spec; done = 1 }
+            name = $0
+            sub(/^[[:space:]]*\[/, "", name)
+            sub(/\][[:space:]]*$/, "", name)
+            if (name == section) { in_sec = 1; found_sec = 1 } else { in_sec = 0 }
+            print
+            next
+        }
+        {
+            if (in_sec && !done && $0 ~ "^[[:space:]]*" key "[[:space:]]*=") {
+                print key " = " spec
+                done = 1
+                next
+            }
+            print
+        }
+        END {
+            if (!done) {
+                if (!found_sec) { print ""; print "[" section "]" }
+                print key " = " spec
+            }
+        }
+    ' "$manifest" > "$tmp" && mv "$tmp" "$manifest"
+}
+
+__prj_rust_manifest_rm() {
+    local manifest="$1" key="$2" section="${3:-dependencies}"
+    local tmp="${manifest}.tmp"
+    awk -v key="$key" -v section="$section" '
+        BEGIN { in_sec = 0 }
+        /^[[:space:]]*\[[^]]+\][[:space:]]*$/ {
+            name = $0
+            sub(/^[[:space:]]*\[/, "", name)
+            sub(/\][[:space:]]*$/, "", name)
+            if (name == section) { in_sec = 1 } else { in_sec = 0 }
+            print
+            next
+        }
+        {
+            if (in_sec && $0 ~ "^[[:space:]]*" key "[[:space:]]*=") next
+            print
+        }
+    ' "$manifest" > "$tmp" && mv "$tmp" "$manifest"
+}
+
+__prj_rust_dep_names() {
+    local manifest="$1/Cargo.toml" line section=""
+    [[ -f "$manifest" ]] || return 1
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" =~ ^[[:space:]]*\[([^]]+)\] ]]; then
+            section="${BASH_REMATCH[1]}"
+            continue
+        fi
+        case "$section" in
+            dependencies|dev-dependencies|build-dependencies)
+                if [[ "$line" =~ ^[[:space:]]*([A-Za-z0-9_-]+)[[:space:]]*= ]]; then
+                    echo "${BASH_REMATCH[1]}"
+                fi
+                ;;
+        esac
+    done < "$manifest"
+}
+
+__prj_rust_dep_declared() {
+    local root="$1" name="$2"
+    __prj_rust_dep_names "$root" | grep -qx -- "$name"
+}
+
+__prj_rust_lock_version() {
+    local root="$1" name="$2" lock="$1/Cargo.lock" line in_pkg=0 pkg=""
+    [[ -f "$lock" ]] || return 1
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" == "[[package]]" ]]; then
+            in_pkg=1
+            pkg=""
+            continue
+        fi
+        if (( in_pkg )); then
+            if [[ "$line" =~ ^name[[:space:]]*=[[:space:]]*\"([^\"]+)\" ]]; then
+                pkg="${BASH_REMATCH[1]}"
+            elif [[ "$line" =~ ^version[[:space:]]*=[[:space:]]*\"([^\"]+)\" ]]; then
+                if [[ "$pkg" == "$name" ]]; then
+                    echo "${BASH_REMATCH[1]}"
+                    return 0
+                fi
+            fi
+        fi
+    done < "$lock"
+    return 1
+}
+
+__prj_rust_dep_spec() {
+    local name="$1" alias="$2" version="$3" git="$4" branch="$5" tag="$6" path="$7"
+    local value
+    if [[ -n "$git" ]]; then
+        value="git = \"$git\""
+        [[ -n "$branch" ]] && value+=", branch = \"$branch\""
+        [[ -n "$tag" ]] && value+=", tag = \"$tag\""
+    elif [[ -n "$path" ]]; then
+        value="path = \"$path\""
+    else
+        [[ -z "$version" || "$version" == "latest" ]] && version="*"
+        value="version = \"$version\""
+    fi
+    if [[ "$alias" != "$name" ]]; then
+        printf '{ package = "%s", %s }' "$name" "$value"
+    else
+        printf '{ %s }' "$value"
+    fi
+}
+
+__prj_rust_dep_add() {
+    local root="$1" proj="$2" env="$3"; shift 3
+    local spec="" name="" alias="" version="" from="" git="" branch="" tag="" path=""
+    local section="dependencies"
+    local -a features=() extra=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -f|--from) from="$2"; shift 2 ;;
+            -a|--as) alias="$2"; shift 2 ;;
+            -v|--version) version="$2"; shift 2 ;;
+            --features) features+=("$2"); shift 2 ;;
+            --git) git="$2"; shift 2 ;;
+            --branch) branch="$2"; shift 2 ;;
+            --tag) tag="$2"; shift 2 ;;
+            --path) path="$2"; shift 2 ;;
+            --dev) section="dev-dependencies"; shift ;;
+            --build) section="build-dependencies"; shift ;;
+            --optional|--no-default-features) extra+=("$1"); shift ;;
+            -*) extra+=("$1"); shift ;;
+            *)
+                if [[ -z "$spec" ]]; then spec="$1"; fi
+                shift
+                ;;
+        esac
+    done
+    [[ -z "$spec" ]] && return 1
+
+    if [[ "$spec" == *@* && "$spec" != @* ]]; then
+        name="${spec%@*}"
+        [[ -z "$version" ]] && version="${spec##*@}"
+    elif [[ "$spec" == *=* ]]; then
+        name="${spec%%=*}"
+        version="${spec#*=}"
+        version="${version//\"/}"
+        version="${version// /}"
+    else
+        name="$spec"
+    fi
+    name="${name// /}"
+    [[ -z "$alias" ]] && alias="$name"
+
+    if [[ "$from" == "github" && "$name" == */* ]]; then
+        git="https://github.com/${name}.git"
+        name="${name##*/}"
+        [[ -z "$alias" || "$alias" == */* ]] && alias="$name"
+    fi
+
+    __prj_rust_require_cargo || return 1
+
+    if cargo add --help >/dev/null 2>&1; then
+        local dep_arg="$name"
+        if [[ -n "$version" && "$version" != "latest" && "$version" != "*" ]]; then
+            dep_arg="${name}@${version}"
+        fi
+        local -a cmd=(cargo add "$dep_arg")
+        [[ "$alias" != "$name" ]] && cmd+=(--rename "$alias")
+        [[ -n "$git" ]] && cmd+=(--git "$git")
+        [[ -n "$branch" ]] && cmd+=(--branch "$branch")
+        [[ -n "$tag" ]] && cmd+=(--tag "$tag")
+        [[ -n "$path" ]] && cmd+=(--path "$path")
+        [[ "$section" == "dev-dependencies" ]] && cmd+=(--dev)
+        [[ "$section" == "build-dependencies" ]] && cmd+=(--build)
+        local f
+        for f in "${features[@]}"; do cmd+=(--features "$f"); done
+        cmd+=("${extra[@]}")
+        (cd "$root" && "${cmd[@]}") || return 1
+    else
+        local value
+        value=$(__prj_rust_dep_spec "$name" "$alias" "$version" "$git" "$branch" "$tag" "$path")
+        __prj_rust_manifest_set "$root/Cargo.toml" "$alias" "$value" "$section" || return 1
+        (cd "$root" && cargo fetch) || return 1
+    fi
+
+    __prj_load_omnirc
+    local cur_deps="${PRJ_PROJ_DEPS[$proj]:-}"
+    if [[ " $cur_deps " != *" $alias "* ]]; then
+        [[ -n "$cur_deps" ]] && cur_deps+=" "
+        PRJ_PROJ_DEPS["$proj"]="${cur_deps}${alias}"
+        __prj_save_omnirc
+    fi
+}
+
+__prj_rust_dep_rm() {
+    local root="$1" proj="$2" env="$3"; shift 3
+    local name="$1"
+    [[ -z "$name" ]] && return 1
+
+    __prj_rust_require_cargo || return 1
+    if ! { cargo remove --help >/dev/null 2>&1 && (cd "$root" && cargo remove "$name"); }; then
+        __prj_rust_manifest_rm "$root/Cargo.toml" "$name" "dependencies"
+        __prj_rust_manifest_rm "$root/Cargo.toml" "$name" "dev-dependencies"
+        __prj_rust_manifest_rm "$root/Cargo.toml" "$name" "build-dependencies"
+    fi
+
+    __prj_load_omnirc
+    local cur_deps="${PRJ_PROJ_DEPS[$proj]:-}"
+    local new_deps=""
+    local d
+    for d in $cur_deps; do
+        [[ "$d" != "$name" ]] && new_deps="${new_deps}${new_deps:+ }$d"
+    done
+    PRJ_PROJ_DEPS["$proj"]="$new_deps"
+    __prj_save_omnirc
+
+    __log "Dependency '$name' removed from project '$proj'." -t success -l prj
+}
+
+__prj_rust_dep_ls() {
+    local root="$1" proj="$2" env="$3"; shift 3
+    local file="" mode="all"
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -i|--installed) mode="installed"; shift ;;
+            -m|--missing) mode="missing"; shift ;;
+            -a|--all) mode="all"; shift ;;
+            -*) shift ;;
+            *) file="$1"; shift ;;
+        esac
+    done
+    local dir="$root"
+    if [[ -n "$file" ]]; then
+        dir="${file%/*}"
+        [[ "$dir" == "$file" ]] && dir="."
+        file="${file##*/}"
+        [[ "$file" != "Cargo.toml" ]] && { __log "Expected a Cargo.toml file." -t error -l prj; return 1; }
+    fi
+    local manifest="$dir/Cargo.toml"
+    [[ ! -f "$manifest" ]] && { __log "File not found: $manifest" -t error -l prj; return 1; }
+
+    local name installed
+    while IFS= read -r name; do
+        [[ -z "$name" ]] && continue
+        if __prj_rust_lock_version "$dir" "$name" >/dev/null; then
+            installed=1
+        else
+            installed=0
+        fi
+        if [[ "$mode" == "all" ]]; then
+            (( installed == 1 )) && printf "%s (installed)\n" "$name" || printf "%s (missing)\n" "$name"
+        elif [[ "$mode" == "installed" ]] && (( installed == 1 )); then
+            printf "%s\n" "$name"
+        elif [[ "$mode" == "missing" ]] && (( installed == 0 )); then
+            printf "%s\n" "$name"
+        fi
+    done < <(__prj_rust_dep_names "$dir")
+}
+
+__prj_rust_lib() {
+    local root="$1" proj="$2" env="$3" action="$4"; shift 4
+    case "$action" in
+        i|install) __prj_rust_lib_install "$root" "$proj" "$env" "$@" ;;
+        u|uninstall) __prj_rust_lib_uninstall "$root" "$proj" "$env" "$@" ;;
+        up|update) __prj_rust_lib_update "$root" "$proj" "$env" "$@" ;;
+        access|.) __prj_rust_lib_access "$root" "$proj" "$env" "$@" ;;
+        ls|list) __prj_rust_lib_ls "$root" "$proj" "$env" "$@" ;;
+        sync) __prj_rust_lib_sync "$root" "$proj" "$env" "$@" ;;
+        *) __log "Unknown lib command." -t error -l prj; return 1 ;;
+    esac
+}
+
+__prj_rust_lib_install() {
+    local root="$1" proj="$2" env="$3"; shift 3
+    local lib="" from="" as_name="" version="latest"
+    local -a extra=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -f|--from) from="$2"; shift 2 ;;
+            -a|--as) as_name="$2"; shift 2 ;;
+            --version) version="$2"; shift 2 ;;
+            --features) extra+=(--features "$2"); shift 2 ;;
+            --dev|--build|--optional|--no-default-features) extra+=("$1"); shift ;;
+            -*) shift ;;
+            *) [[ -z "$lib" ]] && lib="$1"; shift ;;
+        esac
+    done
+    [[ -z "$lib" ]] && return 1
+    if [[ -z "$from" ]]; then
+        if [[ "$lib" == */* ]]; then from="github"; else from="crates"; fi
+    fi
+
+    local -a args=()
+    if [[ "$from" == "github" ]]; then
+        local name="${lib##*/}"
+        [[ -z "$as_name" ]] && as_name="$name"
+        args=("$name" --git "https://github.com/${lib}.git" --as "$as_name")
+        [[ "$version" != "latest" ]] && args+=(--tag "$version")
+    else
+        [[ -z "$as_name" ]] && as_name="${lib##*/}"
+        args=("$lib" --as "$as_name")
+        [[ "$version" != "latest" ]] && args+=(--version "$version")
+    fi
+    args+=("${extra[@]}")
+
+    __prj_rust_dep_add "$root" "$proj" "$env" "${args[@]}" || return 1
+
+    __prj_load_omnirc
+    local cur_libs="${PRJ_PROJ_LIBS[$proj]:-}"
+    if [[ " $cur_libs " != *" $as_name "* ]]; then
+        [[ -n "$cur_libs" ]] && cur_libs+=" "
+        PRJ_PROJ_LIBS["$proj"]="${cur_libs}${as_name}"
+        __prj_save_omnirc
+    fi
+    __log "Library '$as_name' registered and installed to project '$proj'." -t success -l prj
+}
+
+__prj_rust_lib_uninstall() {
+    local root="$1" proj="$2" env="$3"; shift 3
+    local lib="$1"
+    [[ -z "$lib" ]] && return 1
+
+    __prj_rust_dep_rm "$root" "$proj" "$env" "$lib" || return 1
+
+    __prj_load_omnirc
+    local cur_libs="${PRJ_PROJ_LIBS[$proj]:-}"
+    local new_libs=""
+    local l
+    for l in $cur_libs; do
+        [[ "$l" != "$lib" ]] && new_libs="${new_libs}${new_libs:+ }$l"
+    done
+    PRJ_PROJ_LIBS["$proj"]="$new_libs"
+    __prj_save_omnirc
+
+    __log "Library '$lib' removed from project '$proj'." -t success -l prj
+}
+
+__prj_rust_lib_update() {
+    local root="$1" proj="$2" env="$3"; shift 3
+    local lib="$1"
+    [[ -z "$lib" ]] && return 1
+    __prj_rust_require_cargo || return 1
+    __log "Updating '$lib' in project '$proj'..." -t info -l prj
+    (cd "$root" && cargo update -p "$lib") || {
+        __log "Failed to update library '$lib'." -t error -l prj
+        return 1
+    }
+    __log "Library '$lib' successfully updated." -t success -l prj
+}
+
+__prj_rust_lib_ls() {
+    local root="$1" proj="$2" env="$3"; shift 3
+    local names
+    names=$(__prj_rust_dep_names "$root" | awk '!seen[$0]++' | tr '\n' ' ')
+    names="${names% }"
+    echo "Libraries for '$proj': ${names:-None}"
+}
+
+__prj_rust_lib_access() {
+    local root="$1" proj="$2" env="$3"; shift 3
+    local lib="$1"
+    [[ -z "$lib" ]] && return 1
+    local cargo_home="${CARGO_HOME:-$HOME/.cargo}" version="" target="" d
+    version=$(__prj_rust_lock_version "$root" "$lib" 2>/dev/null) || version=""
+    shopt -s nullglob
+    if [[ -n "$version" ]]; then
+        for d in "$cargo_home"/registry/src/*/"${lib}-${version}"; do
+            [[ -d "$d" ]] && target="$d"
+        done
+    fi
+    if [[ -z "$target" ]]; then
+        for d in "$cargo_home"/registry/src/*/"${lib}"-*; do
+            [[ -d "$d" ]] && target="$d"
+        done
+    fi
+    shopt -u nullglob
+    if [[ -n "$target" ]]; then
+        cd "$target" || return 1
+        "${SHELL:-bash}"
+    else
+        __log "Dependency '$lib' not found in the cargo registry cache." -t error -l prj
+        return 1
+    fi
+}
+
+__prj_rust_lib_sync() {
+    local root="$1" proj="$2" env="$3"; shift 3
+    local src="" dst=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -f|--from) src="$2"; shift 2 ;;
+            -t|--to) dst="$2"; shift 2 ;;
+            -*) shift ;;
+            *)
+                if [[ -z "$src" ]]; then src="$1"
+                elif [[ -z "$dst" ]]; then dst="$1"
+                fi
+                shift
+                ;;
+        esac
+    done
+    [[ -z "$src" || -z "$dst" ]] && return 1
+
+    if [[ "$src" == "lock" && "$dst" == "omnirc" ]]; then
+        __prj_load_omnirc
+        local libs
+        libs=$(__prj_rust_dep_names "$root" | awk '!seen[$0]++' | tr '\n' ' ')
+        PRJ_PROJ_LIBS["$proj"]="${libs% }"
+        __prj_save_omnirc
+        __log "Synced libs from Cargo.toml to omnirc for '$proj'." -t success -l prj
+    elif [[ "$src" == "omnirc" && "$dst" == "lock" ]]; then
+        __prj_load_omnirc
+        local cur_libs="${PRJ_PROJ_LIBS[$proj]:-}" lib
+        for lib in $cur_libs; do
+            if ! __prj_rust_dep_declared "$root" "$lib"; then
+                __prj_rust_manifest_set "$root/Cargo.toml" "$lib" '{ version = "*" }' "dependencies"
+            fi
+        done
+        __prj_rust_require_cargo && (cd "$root" && cargo fetch) || true
+        __log "Synced libs from omnirc to Cargo.toml for '$proj'." -t success -l prj
+    fi
+}
+
+__prj_rust_dep() {
+    local root="$1" proj="$2" env="$3" action="$4"; shift 4
+    case "$action" in
+        add) __prj_rust_dep_add "$root" "$proj" "$env" "$@" ;;
+        rm|remove) __prj_rust_dep_rm "$root" "$proj" "$env" "$@" ;;
+        ls|list) __prj_rust_dep_ls "$root" "$proj" "$env" "$@" ;;
+        *) __log "Unknown dep command." -t error -l prj; return 1 ;;
+    esac
+}

@@ -1,21 +1,33 @@
-# Omni Python Manager (`py`)
+# Omni Project Manager (`prj`)
 
 # About
 
-**`py`** is a lightweight Python environment, project, library, lockfile, build, and package publishing manager for the [Omni Shell Framework](../omni/README.md). It streamlines Python development by managing `.venv` layouts, `pyproject.toml`, `requirements.txt`, and `py.lock` files, and can build source distributions (`.tar.gz`) and upload them directly to PyPI, TestPyPI, or custom registries via `curl` without requiring external build tools like `build` or `twine`.
+**`prj`** is a lightweight, language-agnostic project, environment, library, lockfile, build, and package publishing manager for the [Omni Shell Framework](../omni/README.md). It keeps one command surface for every language while language-specific behavior lives in a dedicated implementation file.
+
+The project was previously named `py` and only supported Python. It now supports:
+
+| Language | Manifest | Toolchain | Registry |
+| :--- | :--- | :--- | :--- |
+| `python` | `pyproject.toml` | `python3`, `pip`, `.venv` | PyPI / TestPyPI / custom |
+| `rust` | `Cargo.toml` | `cargo` | crates.io / custom cargo registry |
 
 ## Key Features
 
-- **Single-Command Project Initialization (`py init`)**: Bootstraps `pyproject.toml`, `requirements.txt`, `.env`, and a local `.venv` directory linked to the system Python interpreter, and registers the project in `$OMNIRC`.
-- **Isolated Execution (`py exec` / `px`)**: Run scripts or CLI binaries inside the project's `.venv` (`VIRTUAL_ENV`, `PYTHONPATH`, `PATH`) from anywhere without manually activating/deactivating the virtual environment.
-- **Library & Lockfile Management (`py lib`)**: Install packages from PyPI or directly from GitHub (`<owner>/<repo>`), track exact installed specs in `py.lock` and `$OMNIRC`, jump into installed package directories (`py lib access`), and sync state between `py.lock` and `$OMNIRC`.
-- **Dependency Synchronization (`py dep`)**: Add, remove, and audit installed vs. missing dependencies across `pyproject.toml` and `requirements.txt`.
-- **Zero-Dependency Build & Publish (`py proj build` / `push`)**: Bump semantic versions in `pyproject.toml`, build standard `.tar.gz` sdist archives into `dist/`, and publish directly to PyPI/TestPyPI using `curl` multipart uploads with SHA-256 digests.
+- **Language-agnostic interface**: the same `prj` commands work for Python and Rust.
+- **Automatic language detection**: looks for `pyproject.toml` or `Cargo.toml` in the current directory and its parents. Override with `-l|--lang` or a `.prj` file containing `lang: <name>`.
+- **Project registration** (`prj proj`): register, inspect, and remove projects in `$OMNIRC`, with the language stored alongside the directory.
+- **Isolated execution** (`prj run` / `px`): run a script or command inside the project environment.
+- **Library management** (`prj lib`): install, update, remove, list, open, and sync libraries for the project language.
+- **Dependency management** (`prj dep`): add, remove, and audit declared project dependencies.
+- **Versioning, build, and publish** (`prj proj`): consistent semantic version bumps plus language-native build/publish commands.
+- **Aliases**: `p` is `prj`, and `px` is `p run`.
 
 ## Prerequisites
 
-- `python3` and `pip` (`python3 -m pip`)
-- `curl`, `tar`, `awk`, `sha256sum` (or `shasum`)
+Common: `bash`, `awk`, `curl`, `tar`, `sha256sum` (or `shasum`).
+
+- Python: `python3` and `pip` (`python3 -m pip`).
+- Rust: `cargo`.
 
 ---
 
@@ -25,19 +37,19 @@
 
 ```bash
 omni providers install omni
-omni tools use py --provider omni
+omni tools use prj --provider omni
 ```
 
 ## From a Local Directory
 
 ```bash
-omni tools use -p /path/to/omni/py
+omni tools use -p /path/to/omni/prj
 ```
 
 ## Directly from GitHub
 
 ```bash
-omni tools use -u https://github.com/omnishell/py.git
+omni tools use -u https://github.com/omnishell/prj.git
 ```
 
 ---
@@ -45,163 +57,243 @@ omni tools use -u https://github.com/omnishell/py.git
 # Usage
 
 ```bash
-py <init|provider|proj|lib|dep|exec> [subcommand] [options]
+prj <init|provider|proj|lib|dep|lang|run> [subcommand] [options]
+p   <...>                 # alias for prj
+px  <...>                 # alias for prj run
 ```
 
-## 1. Initialize a Project (`py init`)
-
-Initialize the current directory as an Omni Python project:
+Language selection is automatic. Use `-l|--lang <python|rust>` on commands that support it when a directory contains more than one supported manifest.
 
 ```bash
-py init [<omni_env>]
-```
+# List supported language implementations
+prj lang ls
 
-`py init` performs the following setup:
-1. Creates a default `pyproject.toml` if one does not exist.
-2. Registers the project in `$OMNIRC` (`PY_PROJS` and `ENV_PY_PROJS`).
-3. Creates `.env`, `requirements.txt`, and `.venv/` (configuring `lib/pythonX.Y/site-packages` and `bin/python` / `bin/python3` symlinks).
+# Show the language detected for the current directory
+prj lang detect
+```
 
 ---
 
-## 2. Running Commands in `.venv` (`py exec` / `px`)
-
-Execute any `.py` script, Python module, or executable inside the project's `.venv` environment (automatically enabled with the `px` alias):
+## 1. Initialize a Project (`prj init`)
 
 ```bash
-# Run a Python script
-py exec main.py --port 8000
+prj init [<env>] [-l|--lang <python|rust>]
+```
+
+- In an existing project, the detected language and project name are reused.
+- In an empty directory, the language defaults to `python` unless `-l|--lang` is given.
+- Python creates `pyproject.toml`, `.env`, `requirements.txt`, and `.venv` (or their `<env>`-suffixed variants).
+- Rust creates `Cargo.toml`, `src/main.rs` (when no `src/main.rs` or `src/lib.rs` exists), and `.env`.
+- The project is registered in `$OMNIRC` with its language and directory.
+
+---
+
+## 2. Running Commands (`prj run` / `px`)
+
+```bash
+# Python: run a script or a command inside .venv
+prj run main.py --port 8000
 px main.py --port 8000
+px pytest -v
 
-# Run an entrypoint or interpreter command inside .venv
-py run pytest -v
-px python3 -c "import sys; print(sys.path)"
+# Rust: run the current crate (arguments are forwarded to the binary)
+prj run
+prj run --help
+
+# Rust: run the built binary or a command with target/{debug,release} on PATH
+prj run my-binary --flag
+prj run cargo test
 ```
 
 ---
 
-## 3. Project Lifecycle, Versioning, Building & Publishing (`py proj`)
+## 3. Project Lifecycle (`prj proj`)
 
 ```bash
-# List registered Python projects (* indicates active project in $PWD)
-py proj ls
+# List registered projects (name, language, directory)
+prj proj ls
 
-# Register an existing directory as a project
-py proj set [<name>] [-d|--dir <directory>]
+# Register an existing directory (language auto-detected)
+prj proj set [<name>] [-d|--dir <directory>] [-l|--lang <language>]
 
-# Unregister a project from $OMNIRC
-py proj rm <name>
+# Remove a project registration
+prj proj rm <name>
 ```
 
-### Semantic Version Management (`py proj version`)
+### Semantic Version Management (`prj proj version`)
 
-Read or update the `version` field in `pyproject.toml`:
+Reads and updates the language manifest (`pyproject.toml` or `Cargo.toml`):
 
 ```bash
-# Print current project version
-py proj version
-py proj v
-
-# Increment major, minor, or patch version
-py proj version up patch
-py proj version up minor
-py proj version up major
-
-# Decrement major, minor, or patch version
-py proj version down patch
-
-# Set an explicit version string
-py proj version 1.2.0
+prj proj version                          # print current version
+prj proj version up patch|minor|major
+prj proj version down patch|minor|major
+prj proj version 1.2.0
 ```
 
-### Building Distributions (`py proj build`)
-
-Package the project into `dist/<name>-<version>.tar.gz`:
+### Building (`prj proj build`)
 
 ```bash
-py proj build [-e|--env <project_name>]
+# Python: build dist/<name>-<version>.tar.gz
+prj proj build [-e|--env <env>]
+
+# Rust: cargo build --release (use --debug for a debug build)
+prj proj build [-e|--env <env>] [--debug]
 ```
 
-### Publishing to PyPI / TestPyPI (`py proj push` / `publish`)
-
-Upload built distributions in `dist/` to PyPI, TestPyPI, or a custom legacy upload URL:
+### Publishing (`prj proj push` / `publish`)
 
 ```bash
-# Publish using PYPI_API_TOKEN environment variable or configured pypi provider credentials
-export PYPI_API_TOKEN="pypi-AgEIcHlwaS5vcmc..."
-py proj push
+# Python: upload dist/* to PyPI (or a custom legacy endpoint)
+export PYPI_API_TOKEN="pypi-..."
+prj proj push
+prj proj publish -r testpypi -u __token__ -p "$TEST_PYPI_TOKEN"
+prj proj push --url https://upload.example.com/legacy/ -u <user> -p <pass>
 
-# Publish to TestPyPI or specify explicit credentials
-py proj publish -r|--registry testpypi -u __token__ -p "$TEST_PYPI_TOKEN"
-
-# Publish to a custom package index URL
-py proj push --url https://upload.example.com/legacy/ -u <user> -p <pass>
+# Rust: cargo publish to crates.io or a named cargo registry
+prj proj push
+prj proj push -r my-registry -p "$CARGO_REGISTRY_TOKEN"
+prj proj push --dry-run --allow-dirty
 ```
 
 ---
 
-## 4. Library & Lockfile Management (`py lib`)
-
-Manage installed libraries in `.venv`, tracked in both `py.lock` and `$OMNIRC`:
+## 4. Library Management (`prj lib`)
 
 ```bash
-# Install a library from PyPI (default) or GitHub into the project's .venv
-py lib install <pkg> [--version <ver>] [-a|--as <alias>] [-p|--project <proj>]
-py lib i <owner>/<repo> -f|--from github [-a|--as <alias>] [--version <tag_or_branch>]
+# Python
+prj lib install <pkg> [--version <ver>] [-a|--as <alias>] [-p|--project <proj>]
+prj lib install <owner>/<repo> -f|--from github [-a|--as <alias>] [--version <tag>]
+prj lib ls [-p|--project <proj>]
+prj lib update <lib> [-p|--project <proj>]
+prj lib uninstall <lib> [-p|--project <proj>]
+prj lib access <lib> [-p|--project <proj>]
+prj lib sync --from lock --to omnirc [-p|--project <proj>]
+prj lib sync --from omnirc --to lock [-p|--project <proj>]
 
-# List libraries registered for the project
-py lib ls [-p|--project <proj>]
+# Rust
+prj lib install serde --version 1.0
+prj lib install serde --features derive
+prj lib install <owner>/<repo> -f|--from github [--version <tag>]
+prj lib ls
+prj lib update <crate>
+prj lib uninstall <crate>
+prj lib access <crate>
+prj lib sync --from lock --to omnirc
+prj lib sync --from omnirc --to lock
+```
 
-# Upgrade an installed library according to its py.lock specification
-py lib update <lib_name> [-p|--project <proj>]
-py lib up <lib_name>
+Python lock data is written to `prj.lock` (old `py.lock` files are read automatically). Rust uses `Cargo.toml` and `Cargo.lock` as the source of truth.
 
-# Uninstall/remove a library registration from py.lock and $OMNIRC
-py lib uninstall <lib_name> [-p|--project <proj>]
-py lib u <lib_name>
+---
 
-# Open an interactive subshell directly inside .venv/.../site-packages/<lib>
-py lib access <lib_name> [-p|--project <proj>]
-py lib . <lib_name>
+## 5. Dependency Management (`prj dep`)
 
-# Synchronize library definitions between py.lock and $OMNIRC
-py lib sync --from lock --to omnirc [-p|--project <proj>]
-py lib sync --from omnirc --to lock [-p|--project <proj>]
+```bash
+# Python
+prj dep add "requests>=2.31.0" [-p|--project <proj>]
+prj dep rm requests [-p|--project <proj>]
+prj dep ls [-a|--all] [-i|--installed] [-m|--missing] [-p|--project <proj>]
+
+# Rust
+prj dep add serde --version 1.0
+prj dep add serde --features derive
+prj dep add tokio --dev
+prj dep rm serde
+prj dep ls [-a|--all] [-i|--installed] [-m|--missing]
 ```
 
 ---
 
-## 5. Dependency Management (`py dep`)
+## 6. Package Providers (`prj provider`)
 
-Manage declared project dependencies in `pyproject.toml` and `requirements.txt`:
+Providers are shared across languages. Defaults include `pypi`, `crates`, and `github`.
 
 ```bash
-# Add a dependency to pyproject.toml, requirements.txt, and $OMNIRC
-py dep add "requests>=2.31.0" [-p|--project <proj>]
-
-# Remove a dependency from pyproject.toml, requirements.txt, and $OMNIRC
-py dep rm requests [-p|--project <proj>]
-
-# List declared dependencies and check whether each is installed in .venv
-py dep ls [-a|--all] [-p|--project <proj>] [<requirements_file>]
-
-# List only installed or only missing dependencies
-py dep ls -i|--installed
-py dep ls -m|--missing
+prj provider ls
+prj provider set <name> --type <registry|git> [--url <url>] [--user <user>] [--pass <pass_or_token>]
+prj provider rm <name>
 ```
 
 ---
 
-## 6. Package Providers (`py provider`)
+# Architecture
 
-Configure package registries (`pypi`, custom indices) and Git hosts (`github`, custom Git servers) in `$OMNIRC`:
+```text
+prj/
+├── init                  # CLI entrypoint, aliases, completion
+├── mods/
+│   ├── helper            # common interface, project detection, dispatch
+│   └── langs/
+│       ├── python        # Python implementation
+│       └── rust          # Rust implementation
+└── README.md
+```
+
+`mods/helper` owns everything language-neutral:
+
+- `$OMNIRC` state (`PRJ_PROVIDERS`, `PRJ_PROJS`, `PRJ_PROJ_LIBS`, `PRJ_PROJ_DEPS`)
+- supported-language discovery
+- manifest-based root/language detection
+- project registration and resolution
+- provider management
+- semantic version arithmetic
+- common command parsing and dispatch
+
+`mods/langs/<name>` contains only language-specific behavior. Files in `mods/langs/` are discovered automatically, so adding a language is normally just adding one file.
+
+## Language Interface
+
+Each language implementation must define all of the following functions. The dispatcher calls them with the resolved project root, so implementations never need to search for it themselves.
 
 ```bash
-# List configured providers (defaults include `pypi` and `github`)
-py provider ls
+__prj_<lang>_manifest
+# Print the manifest filename used for detection, e.g. "Cargo.toml".
 
-# Add or update a registry or git provider
-py provider set <name> --type <registry|git> [--url <url>] [--user <user>] [--pass <pass_or_token>]
+__prj_<lang>_init <root> <name> <env>
+# Create the project scaffold and language environment.
 
-# Remove a provider
-py provider rm <name>
+__prj_<lang>_name <root>
+# Print the project/package name from the manifest.
+
+__prj_<lang>_version_get <root>
+# Print the current version.
+
+__prj_<lang>_version_set <root> <version>
+# Write a new version into the manifest.
+
+__prj_<lang>_build <root> <env> [args...]
+# Build the project in a language-native way.
+
+__prj_<lang>_publish <root> <env> [args...]
+# Publish the project to a registry.
+
+__prj_<lang>_run <root> <env> [args...]
+# Execute a script/command inside the project environment.
+
+__prj_<lang>_lib <root> <proj> <env> <action> [args...]
+# Implement install, uninstall, update, access, ls, and sync.
+
+__prj_<lang>_dep <root> <proj> <env> <action> [args...]
+# Implement add, rm, and ls.
 ```
+
+An optional `__prj_<lang>_description` may return a one-line description for `prj lang ls`.
+
+### Adding a New Language
+
+1. Create `mods/langs/<lang>`.
+2. Set `__prj_<lang>_manifest` to the file that marks a project of that language.
+3. Implement the remaining interface functions above.
+4. Run `prj lang ls` to confirm it was discovered.
+
+No change to `init` or `mods/helper` is required.
+
+---
+
+# Migration from `py`
+
+- Command: `py` -> `prj` (`p` and `px` remain available).
+- Project registry: `PY_*` arrays in `$OMNIRC` are migrated to `PRJ_*` on load/save.
+- Python lockfile: `py.lock` is read when `prj.lock` does not exist; new writes go to `prj.lock`.
+- Python virtual environments and `pyproject.toml` are unchanged.
